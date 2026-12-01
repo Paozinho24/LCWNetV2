@@ -663,8 +663,25 @@ class DeformableResidualBlock(nn.Module):
 
         return x + out
 
-#Usar apenas um retorno no cross attenction , porém nisso é preciso o caminho principal da rede
 
+class AdaptiveChromaticDenoisingBlock(nn.Module):
+    
+    def __init__(self, channels, layernorm_type="WithBias"):
+        super().__init__()
+        
+        self.norm = LayerNorm2D(channels, layernorm_type)
+        self.dwconv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, dilation=1, groups=channels)
+        self.dwconv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=2, dilation=2, groups=channels)
+        self.dwconv3 = nn.Conv2d(channels, channels, kernel_size=3, padding=3, dilation=3, groups=channels)
+        
+        #fusão 
+        
+        self.fusion = nn.Sequential(nn.Conv2d(channels*3, channels, kernel_size=1), nn.PReLU(num_parameters=channels))
+        
+        self.noise_head = nn.Sequential(nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels), 
+                                        nn.PReLU(num_parameters=channels), 
+                                        nn.Conv2d(channels, channels, kernel_size=1))
+        
 
 # Arquitetura principal.
 
@@ -714,6 +731,7 @@ class LCWHVINet(nn.Module):
         nn.init.zeros_(self.intensity_global[-1].weight)
         nn.init.zeros_(self.intensity_global[-1].bias)
 
+        self.color_denoising = (AdaptiveChromaticDenoisingBlock(channels=channels,layernorm_type=layernorm_type))
 
 
         # Converte RGB <-> HVI.
@@ -845,18 +863,13 @@ class LCWHVINet(nn.Module):
         else:
             wave_feat = torch.zeros_like(intensity_feat)
             
-        # intensity_feat = intensity_feat + self.wavelet_scale * wave_feat
 
-        # # 4. Processamento profundo com Restormer, sem janelas espaciais.
-        # color_feat = self.color_body(color_feat)
-        # intensity_feat = self.intensity_body(intensity_feat)
-        
         intensity_feat = intensity_feat + self.wavelet_scale * wave_feat 
         
-        #4. Refinamento especial adaptativo com convoluções deformáveis para intensidade
+        # Refinamento especial adaptativo com convoluções deformáveis para intensidade
         intensity_feat = self.intensity_deform(intensity_feat) 
-        
-        # 5. Processamento profundo com Restormer, sem janelas espaciais.
+    
+        # Processamento profundo com Restormer, sem janelas espaciais.
         color_feat = self.color_body(color_feat)
         intensity_feat = self.intensity_body(intensity_feat)
 
@@ -864,10 +877,15 @@ class LCWHVINet(nn.Module):
 
         intensity_feat = intensity_feat + global_context
         
-        # 6. Interacao controlada entre os dois ramos.
+        
+        
+        # Interacao controlada entre os dois ramos.
         color_feat, intensity_feat = self.cross_fusion(color_feat, intensity_feat)
 
-        # 7. Corrige intensidade por uma curva limitada e iniciada em identidade.
+        color_feat, intensity_feat = self.color_denoising(color_feat, intensity_feat)
+
+
+        # Corrige intensidade por uma curva limitada e iniciada em identidade.
         raw_curve = self.intensity_head(intensity_feat)
         intensity_curve , curve = self.apply_intensity_curve(intensity_in, raw_curve)
         
@@ -876,11 +894,10 @@ class LCWHVINet(nn.Module):
         residual_i = 0.1 * torch.tanh(self.intensity_residual_head(intensity_feat))
         intensity_out = (intensity_curve + residual_i).clamp(0.0,1.0)
         
-        
         # raw_curve = self.intensity_head(intensity_feat)
         # intensity_out, curve = self.apply_intensity_curve(intensity_in, raw_curve)
 
-        # 8. Cor: travada na fase inicial ou corrigida por delta pequeno e limitado.
+        # Cor: travada na fase inicial ou corrigida por delta pequeno e limitado.
         raw_delta_hv = self.color_head(color_feat)
         
         if self.color_mode == "lock":
@@ -891,7 +908,7 @@ class LCWHVINet(nn.Module):
         #Quefren recomendar usar contatenacao. 
         hv_out = (hv_in + delta_hv).clamp(-1.0, 1.0)
 
-        # 9. Junta H, V e I corrigidos e volta para RGB.
+        # Junta H, V e I corrigidos e volta para RGB.
         hvi_out = torch.cat([hv_out, intensity_out], dim=1)
         output = self.hvi.hvi_to_rgb(hvi_out).clamp(0.0, 1.0)
 
