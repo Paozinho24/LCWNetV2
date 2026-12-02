@@ -665,24 +665,52 @@ class DeformableResidualBlock(nn.Module):
 
 
 class AdaptiveChromaticDenoisingBlock(nn.Module):
-    
+
     def __init__(self, channels, layernorm_type="WithBias"):
         super().__init__()
-        
+
         self.norm = LayerNorm2D(channels, layernorm_type)
-        self.dwconv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, dilation=1, groups=channels)
-        self.dwconv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=2, dilation=2, groups=channels)
-        self.dwconv3 = nn.Conv2d(channels, channels, kernel_size=3, padding=3, dilation=3, groups=channels)
-        
-        #fusão 
-        
-        self.fusion = nn.Sequential(nn.Conv2d(channels*3, channels, kernel_size=1), nn.PReLU(num_parameters=channels))
-        
-        self.noise_head = nn.Sequential(nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels), 
-                                        nn.PReLU(num_parameters=channels), 
-                                        nn.Conv2d(channels, channels, kernel_size=1))
-    
-     def forward(self, x):
+
+        self.dwconv1 = nn.Conv2d(
+            channels, channels, kernel_size=3,
+            padding=1, dilation=1, groups=channels
+        )
+
+        self.dwconv2 = nn.Conv2d(
+            channels, channels, kernel_size=3,
+            padding=2, dilation=2, groups=channels
+        )
+
+        self.dwconv3 = nn.Conv2d(
+            channels, channels, kernel_size=3,
+            padding=3, dilation=3, groups=channels
+        )
+
+        # Fusão multiescala.
+        self.fusion = nn.Sequential(
+            nn.Conv2d(channels*3, channels, kernel_size=1),
+            nn.PReLU(num_parameters=channels)
+        )
+
+        # Predição do residual cromático.
+        self.noise_head = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3,
+                      padding=1, groups=channels),
+            nn.PReLU(num_parameters=channels),
+            nn.Conv2d(channels, channels, kernel_size=1)
+        )
+
+        # Gate adaptativo.
+        self.gate = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1),
+            nn.Sigmoid()
+        )
+
+        # Inicialização residual em identidade.
+        nn.init.zeros_(self.noise_head[-1].weight)
+        nn.init.zeros_(self.noise_head[-1].bias)
+
+    def forward(self, x):
 
         x_norm = self.norm(x)
 
