@@ -681,6 +681,24 @@ class AdaptiveChromaticDenoisingBlock(nn.Module):
         self.noise_head = nn.Sequential(nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels), 
                                         nn.PReLU(num_parameters=channels), 
                                         nn.Conv2d(channels, channels, kernel_size=1))
+    
+     def forward(self, x):
+
+        x_norm = self.norm(x)
+
+        f1 = self.dwconv1(x_norm)
+        f2 = self.dwconv2(x_norm)
+        f3 = self.dwconv3(x_norm)
+
+        features = self.fusion(
+            torch.cat([f1, f2, f3], dim=1)
+        )
+
+        noise_residual = self.noise_head(features)
+
+        gate = self.gate(features)
+
+        return x - gate * noise_residual
         
 
 # Arquitetura principal.
@@ -878,11 +896,10 @@ class LCWHVINet(nn.Module):
         intensity_feat = intensity_feat + global_context
         
         
-        
         # Interacao controlada entre os dois ramos.
         color_feat, intensity_feat = self.cross_fusion(color_feat, intensity_feat)
 
-        color_feat, intensity_feat = self.color_denoising(color_feat, intensity_feat)
+        color_feat = self.color_denoising(color_feat)
 
 
         # Corrige intensidade por uma curva limitada e iniciada em identidade.
