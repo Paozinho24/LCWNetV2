@@ -701,7 +701,12 @@ class LCWHVINet(nn.Module):
         img = img.clamp(0.0, 1.0)
 
         # 1. RGB -> HVI.
-        hvi_in = self.hvi.rgb_to_hvi(img)
+        
+        
+        with torch.autocast(device_type=img.device.type,enabled=False):
+            hvi_in = self.hvi.rgb_to_hvi(img.float())
+                
+        
         hv_in = hvi_in[:, 0:2]
         intensity_in = hvi_in[:, 2:3]
 
@@ -784,8 +789,11 @@ class LCWHVINet(nn.Module):
         # Correção cromática efetiva.
         delta_hv = hv_out - hv_in        
         # Junta H, V e I corrigidos e volta para RGB.
+        
         hvi_out = torch.cat([hv_out, intensity_out], dim=1)
-        output = self.hvi.hvi_to_rgb(hvi_out).clamp(0.0, 1.0)
+        
+        with torch.autocast(device_type=img.device.type,enabled=False):
+            output = self.hvi.hvi_to_rgb(hvi_out.float()).clamp(0.0, 1.0)
 
         # Valores internos para validacao e diagnostico.
         if not self.training:

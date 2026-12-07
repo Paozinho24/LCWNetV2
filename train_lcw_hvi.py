@@ -431,10 +431,34 @@ def train_one_epoch(
 
         optimizer.zero_grad(set_to_none=True)
 
-        # Forward com informações HVI auxiliares.
-        output, aux = model(input_img, return_aux=True)
-        loss, loss_logs = criterion(output, label, aux)
+        # Habilita BF16 nas GPUs compatíveis.
 
+        use_amp = (
+            device.type == "cuda"
+            and torch.cuda.is_bf16_supported()
+        )
+
+        with torch.autocast(
+            device_type=device.type,
+            dtype=torch.bfloat16,
+            enabled=use_amp
+        ):
+            output, aux = model(
+                input_img,
+                return_aux=True
+            )
+
+        # Mantém a função de perda em FP32.
+        output = output.float()
+        aux = {
+            key: value.float()
+            if torch.is_tensor(value)
+            and value.is_floating_point()
+            else value
+
+            for key, value in aux.items()
+        }
+        loss, loss_logs = criterion(output,label.float(),aux)
         if not torch.isfinite(loss):
             raise FloatingPointError(
                 f"Loss inválida na época {epoch + 1}, batch {batch_idx + 1}: "
