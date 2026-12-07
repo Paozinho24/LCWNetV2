@@ -14,18 +14,6 @@ class HVITransform(nn.Module):
             self.density_k = nn.Parameter(torch.tensor([density_k], dtype=torch.float32))
         else:
             self.register_buffer("density_k", torch.tensor([density_k], dtype=torch.float32))
-<<<<<<< HEAD
-            
-    @staticmethod
-    def limit_chroma_vector(hv, eps=1e-8):
-        magnitude = torch.sqrt(
-        hv.pow(2).sum(dim=1,keepdim=True)+ eps)
-        scale = torch.clamp(1.0 / magnitude,max=1.0)
-        return hv * scale
-    
-=======
-
->>>>>>> parent of a60fa95 (Adicionado o delta ao dicionário)
     def current_k(self):
         # Evita valores nao positivos caso k seja aprendivel.
         
@@ -682,7 +670,6 @@ class LCWHVINet(nn.Module):
         
         # Adicionando uma cabeça residual extra para o ramo de intensidade para pequenas correções de intensidade, caso necessário por causa da transformação matemática. 
         
-        
         self.intensity_residual_head = nn.Sequential(
             nn.Conv2d(channels, channels, kernel_size=3 , padding=1, bias=bias),
             nn.PReLU(num_parameters=channels),
@@ -690,23 +677,12 @@ class LCWHVINet(nn.Module):
 
         )
         
-        
-
-        # A cabeca de cor preve somente uma pequena correcao em H e V.
-        self.color_head = nn.Sequential(
-            nn.Conv2d(channels, channels, 3, padding=1, bias=bias),
+        self.color_head = nn.Sequential(nn.Conv2d(channels, channels, 3,padding=1, bias=bias),
             nn.PReLU(num_parameters=channels),
-            nn.Conv2d(channels, 2, 3, padding=1, bias=True),
+            nn.Conv2d(channels, 3, 3,padding=1, bias=True)
         )
 
-        # Inicializacao em zero: a rede comeca como identidade.
-        nn.init.zeros_(self.intensity_residual_head[-1].weight)
-        nn.init.zeros_(self.intensity_residual_head[-1].bias)
-        nn.init.zeros_(self.intensity_head[-1].weight)
-        nn.init.zeros_(self.intensity_head[-1].bias)
-        nn.init.zeros_(self.color_head[-1].weight)
-        nn.init.zeros_(self.color_head[-1].bias)
-        #Tentar utilizar outros inicializadores nas cabeças 
+        
 
     def current_hvi_k(self):
         return self.hvi.current_k()
@@ -775,20 +751,38 @@ class LCWHVINet(nn.Module):
         residual_i = 0.1 * torch.tanh(self.intensity_residual_head(intensity_feat))
         intensity_out = (intensity_curve + residual_i).clamp(0.0,1.0)
         
-        # raw_curve = self.intensity_head(intensity_feat)
-        # intensity_out, curve = self.apply_intensity_curve(intensity_in, raw_curve)
+     
+        # Reconstrução cromática adaptativa.
 
-        # Cor: travada na fase inicial ou corrigida por delta pequeno e limitado.
-        raw_delta_hv = self.color_head(color_feat)
-        
+        raw_color = self.color_head(color_feat)
+
+        # Separa a cromaticidade e o gate.
+        raw_hv = raw_color[:, 0:2]
+
+        raw_gate = raw_color[:, 2:3]
+
+        # Predição dos componentes cromáticos.
+        hv_pred = torch.tanh(raw_hv)
+
+        # Limita a magnitude do vetor cromático.
+        magnitude = torch.sqrt(hv_pred.pow(2).sum(dim=1,keepdim=True) + 1e-8)
+        hv_pred = (hv_pred / magnitude.clamp_min(1.0))
+
+        # Calcula a sensibilidade cromática
+        # utilizando a intensidade restaurada.
+        k = self.hvi.current_k().to(device=intensity_out.device,dtype=intensity_out.dtype)
+        color_sensitivity = (torch.sin(intensity_out * 0.5 * math.pi) + 1e-8).pow(k)
+        # Modulação cromática no espaço HVI.
+        hv_pred = hv_pred * color_sensitivity
+        # Gate adaptativo por pixel.
+        color_gate = torch.sigmoid(raw_gate)
+        # Compatibilidade com o modo lock.
         if self.color_mode == "lock":
-            delta_hv = raw_delta_hv * 0.0
-        else:
-            delta_hv = self.color_scale * torch.tanh(raw_delta_hv)
-            
-        #Quefren recomendar usar contatenacao. 
-        hv_out = (hv_in + delta_hv).clamp(-1.0, 1.0)
-
+            color_gate = color_gate * 0.0
+        # Reconstrução cromática.
+        hv_out = ((1.0 - color_gate) * hv_in+ color_gate * hv_pred).clamp(-1.0, 1.0)
+        # Correção cromática efetiva.
+        delta_hv = hv_out - hv_in        
         # Junta H, V e I corrigidos e volta para RGB.
         hvi_out = torch.cat([hv_out, intensity_out], dim=1)
         output = self.hvi.hvi_to_rgb(hvi_out).clamp(0.0, 1.0)
@@ -815,6 +809,8 @@ class LCWHVINet(nn.Module):
                 "intensity_out": intensity_out,
                 "curve": curve,
                 "delta_hv": delta_hv,
+                "hv_pred": hv_pred,
+                "color_gate": color_gate,
             }
             return output, aux
 
