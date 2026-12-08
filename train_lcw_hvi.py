@@ -15,13 +15,13 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torch.optim.lr_scheduler import (LinearLR, CosineAnnealingLR, SequentialLR,)
-
+from optimizers.sophia import SophiaG
 
 from models.lcw_hvi_backbone import LCWHVINet
 from models.loss_hvi import LCWHVITotalLoss
 from dataload.llie_dataset import DATASET_CHOICES, build_datasets_from_args
 
-ARCHITECTURE_VERSION = "LCWHVINet_HVI_TESTE_32"
+ARCHITECTURE_VERSION = "LCWHVINet_HVI_TESTE_32_sophia"
 
 LOSS_KEYS = (
     "loss_total", "loss_rgb",'loss_mse', "loss_intensity", "loss_hv", "loss_chroma",
@@ -39,6 +39,8 @@ def get_args():
     # Execução.
     parser.add_argument("--seed", type=int, default=443)
     parser.add_argument("--disable_ddp", action="store_true")
+    parser.add_argument("--disable_amp", action="store_true",
+                        help="Desativa BF16 para testes em FP32.")
 
     # Dataset.
     parser.add_argument("--dataset_root", type=str, default="/home/unicornio/User/DataSetsLLIE")
@@ -104,6 +106,9 @@ def get_args():
     parser.add_argument("--beta2", type=float, default=0.999)
     parser.add_argument("--warmup_epochs", type=int, default=5)
     parser.add_argument("--grad_clip", type=float, default=1.0)
+    parser.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "sophia"])
+    parser.add_argument("--sophia_rho", type=float, default=1.0)
+    parser.add_argument("--hessian_interval", type=int, default=10)
     
     # # Cosine Annealing Warm Restarts
     # parser.add_argument("--restart_cycle", type=int, default=60)
@@ -397,12 +402,46 @@ def reduce_train_statistics(
     return averages
 
 
+def update_sophia_curvature(model, optimizer, input_img):
+    """Estima a diagonal de Gauss-Newton da MSE RGB média em FP32."""
+    optimizer.zero_grad(set_to_none=True)
+    # Forward auxiliar em FP32 para a estimativa de curvatura.
+    with torch.autocast(device_type=input_img.device.type, enabled=False):
+        prediction = model(input_img.float()).float()
+    # Vetor aleatório com distribuição normal.
+    probe = torch.randn_like(prediction)
+    # Normalização correspondente à MSE média.
+    normalization = math.sqrt(2.0 / prediction.numel())
+    # Produto escalar aleatório.
+    curvature_proxy = (
+        prediction * probe
+    ).sum() * normalization
+    if not torch.isfinite(curvature_proxy):
+        raise FloatingPointError(
+            "Estimativa de curvatura inválida."
+        )
+    curvature_proxy.backward()
+    # Não aplica clipping ao gradiente auxiliar: ele estima a curvatura.
+    # Evita contaminar a média da Hessiana com gradientes NaN/Inf.
+    finite_grads = [torch.isfinite(p.grad).all()
+                    for p in model.parameters() if p.grad is not None]
+    if not finite_grads or not torch.stack(finite_grads).all():
+        raise FloatingPointError("Gradientes auxiliares do Sophia inválidos.")
+    optimizer.update_hessian()
+    optimizer.zero_grad(set_to_none=True)
+
+
 # Executa uma época de treinamento.
 def train_one_epoch(
-    model, device, train_loader, optimizer, scheduler,
-    criterion, epoch, rank, grad_clip, log_interval,
+    model, device, train_loader,
+    optimizer, scheduler,
+    criterion, epoch, rank,
+    grad_clip, log_interval,
+    hessian_interval=10, use_amp=None,
 ):
     model.train()
+    if use_amp is None:
+        use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
     total_batches = len(train_loader)
     log_interval = max(1, int(log_interval))
 
@@ -423,20 +462,22 @@ def train_one_epoch(
         # LOW e GT chegam em RGB [0,1].
         input_img = batch_data["input"].to(device, non_blocking=True)
         label = batch_data["label"].to(device, non_blocking=True)
-
+        
+        
         if input_img.min() < 0.0 or input_img.max() > 1.0:
             raise RuntimeError("Input fora de [0,1].")
         if label.min() < 0.0 or label.max() > 1.0:
             raise RuntimeError("GT fora de [0,1].")
 
+        # Atualiza a curvatura antes do forward/backward da loss principal.
+        global_step = epoch * total_batches + batch_idx
+        if isinstance(optimizer, SophiaG):
+            if global_step % hessian_interval == 0:
+                update_sophia_curvature(model, optimizer, input_img)
+
         optimizer.zero_grad(set_to_none=True)
 
-        # Habilita BF16 nas GPUs compatíveis.
-
-        use_amp = (
-            device.type == "cuda"
-            and torch.cuda.is_bf16_supported()
-        )
+        # Habilita BF16 nas GPUs compatíveis, salvo --disable_amp.
 
         with torch.autocast(
             device_type=device.type,
@@ -470,13 +511,19 @@ def train_one_epoch(
         # Limita a norma global dos gradientes.
         if grad_clip > 0.0:
             total_norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), max_norm=grad_clip
+                model.parameters(), max_norm=grad_clip,
+                error_if_nonfinite=True,
             )
             grad_norm = float(total_norm.detach().cpu())
         else:
             grad_norm = 0.0
 
-        optimizer.step()
+        # A estimativa de curvatura já foi normalizada por N elementos RGB.
+        # O bs padrão do SophiaG (5120) seria incorreto neste caso.
+        if isinstance(optimizer, SophiaG):
+            optimizer.step(bs=1)
+        else:
+            optimizer.step()
 
         if scheduler is not None:
             scheduler.step()
@@ -783,6 +830,8 @@ def save_checkpoint(
         "epoch": epoch,
         "model_state_dict": get_model_module(model).state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
+        "optimizer_name": args.optimizer,
+        "sophia_curvature_version": "rgb_mse_gn_bs1" if args.optimizer == "sophia" else None,
         "scheduler_state_dict": scheduler.state_dict() if scheduler else None,
         "metrics": metrics,
         "config": vars(args),
@@ -801,6 +850,20 @@ def load_checkpoint(path, model, optimizer, scheduler, device, args):
         raise RuntimeError(
             f"Checkpoint incompatível. Esperado={ARCHITECTURE_VERSION!r}; "
             f"encontrado={version or 'não registrado'!r}."
+        )
+
+    # Não transfere estados de AdamW para Sophia ou vice-versa.
+    saved_optimizer = checkpoint.get("optimizer_name",
+        checkpoint.get("config", {}).get("optimizer", "adamw"))
+    if saved_optimizer != args.optimizer:
+        raise RuntimeError(
+            f"--resume incompatível: checkpoint usa {saved_optimizer}, "
+            f"mas a execução usa {args.optimizer}. Inicie um novo treino."
+        )
+    if args.optimizer == "sophia" and checkpoint.get("sophia_curvature_version") != "rgb_mse_gn_bs1":
+        raise RuntimeError(
+            "Checkpoint Sophia anterior à correção bs=1. "
+            "Inicie um novo treino para não reutilizar estados incompatíveis."
         )
 
     saved = checkpoint.get("structural_config", {})
@@ -962,6 +1025,9 @@ def main():
             if torch.cuda.is_available():
                 torch.cuda.set_device(local_rank)
 
+        if args.optimizer == "sophia" and world_size > 1:
+            raise RuntimeError("Valide primeiro o Sophia com uma GPU.")
+
         set_random_seed(args.seed + rank)
 
         device = (
@@ -969,6 +1035,9 @@ def main():
             if torch.cuda.is_available()
             else torch.device("cpu")
         )
+
+        use_amp = (not args.disable_amp and device.type == "cuda"
+                   and torch.cuda.is_bf16_supported())
 
         if (
             rank == 0
@@ -1040,20 +1109,39 @@ def main():
             edge_strength=args.edge_strength,
         ).to(device)
 
-        # 5. AdamW.
+        # 5. Otimizador: AdamW ou Sophia-G.
         trainable_params = [
             parameter for parameter in model.parameters()
             if parameter.requires_grad
         ]
 
-        optimizer = optim.AdamW(
-            trainable_params,
-            lr=args.lr,
-            betas=(args.beta1, args.beta2),
-            weight_decay=args.weight_decay,
-        )
+        if args.optimizer == "sophia":
 
-        # 6. Scheduler.
+            if world_size > 1:
+                raise RuntimeError("Valide primeiro o Sophia com uma GPU.")
+
+            if args.hessian_interval <= 0:
+                raise ValueError("hessian_interval precisa ser positivo.")
+
+            if args.sophia_rho <= 0:
+                raise ValueError("sophia_rho precisa ser positivo.")
+
+            optimizer = SophiaG(
+                trainable_params,
+                lr=args.lr,
+                betas=(args.beta1, args.beta2),
+                rho=args.sophia_rho,
+                weight_decay=args.weight_decay
+            )
+
+        else:
+            optimizer = optim.AdamW(
+                trainable_params,
+                lr=args.lr,
+                betas=(args.beta1, args.beta2),
+                weight_decay=args.weight_decay
+            )
+
         
         scheduler = build_scheduler(
             optimizer = optimizer,
@@ -1063,27 +1151,8 @@ def main():
             min_lr = args.min_lr,
         )
         
-        
-        # scheduler = ConsineAnnelingWarmRestartsDecay(
-        #     optimizer,
-        #     T_0=args.restart_cycle,
-        #     T_mult=1,
-        #     eta_min=args.min_lr,
-        #     decay=args.restart_decay,
-        # )
-        
-        
-        # scheduler = build_scheduler(
-        #     optimizer,
-        #     args.epochs,
-        #     len(train_loader),
-        #     args.warmup_epochs,
-        #     args.lr,
-        #     args.min_lr,
-        # )
-        
-        
-        
+      
+    
 
         # 7. Checkpoints e resume.
         os.makedirs(args.checkpoints_dir, exist_ok=True)
@@ -1142,6 +1211,12 @@ def main():
             print(f"Color scale:           {args.color_scale}")
             print(f"Curve steps:           {args.curve_steps}")
             print(f"HVI k:                 {args.hvi_k}")
+            print(f"Otimizador:            {args.optimizer}")
+            print(f"AMP BF16:              {use_amp}")
+            if args.optimizer == "sophia":
+                print(f"Sophia rho:            {args.sophia_rho}")
+                print(f"Hessian interval:      {args.hessian_interval}")
+                print("Sophia bs:             1 (curvatura MSE RGB normalizada)")
             print(f"LR:                    {args.lr}")
             print(f"Grad clip:             {args.grad_clip}")
             print(f"Parâmetros totais:     {total_params / 1e6:.3f} M")
@@ -1168,6 +1243,8 @@ def main():
             train_metrics = train_one_epoch(
                 model, device, train_loader, optimizer, scheduler,
                 criterion, epoch, rank, args.grad_clip, args.log_interval,
+                hessian_interval=args.hessian_interval,
+                use_amp=use_amp,
             )
 
             optimizer.zero_grad(set_to_none=True)
