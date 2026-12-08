@@ -12,12 +12,7 @@ from torchvision.transforms.functional import to_pil_image, pil_to_tensor
 from models.lcw_hvi_backbone import LCWHVINet
 from dataload.llie_dataset import DATASET_CHOICES, IMAGE_EXTENSIONS, resolve_dataset_paths
 
-<<<<<<< HEAD
-ARCHITECTURE_VERSION = "LCWHVINet_HVI_TESTE_20_E2"
-=======
 ARCHITECTURE_VERSION = "LCWHVINet_HVI_TESTE_32"
->>>>>>> E1
-
 
 # Argumentos da inferência.
 def get_args():
