@@ -21,7 +21,7 @@ from models.lcw_hvi_backbone import LCWHVINet
 from models.loss_hvi import LCWHVITotalLoss
 from dataload.llie_dataset import DATASET_CHOICES, build_datasets_from_args
 
-ARCHITECTURE_VERSION = "LCWHVINet_HVI_TESTE_17"
+ARCHITECTURE_VERSION = "LCWHVINet_HVI_TESTE_32"
 
 LOSS_KEYS = (
     "loss_total", "loss_rgb",'loss_mse', "loss_intensity", "loss_hv", "loss_chroma",
@@ -50,24 +50,12 @@ def get_args():
     parser.add_argument("--val_gt_path", type=str, default="")
     parser.add_argument("--recursive_dataset", action="store_true")
     parser.add_argument("--patch_size", type=int, default=128)
-    parser.add_argument(
-        "--patches_per_image",
-        type=int,
-        default=0,
-        help=(
-            "quantidade virtual de crops por imagem; "
-            "0 usa automaticamente 1 para LSD e 16 para LOL"
-        ),
-    )
+    parser.add_argument("--patches_per_image",type=int,default=0,help=("quantidade virtual de crops por imagem; "
+"0 usa automaticamente 1 para LSD e 16 para LOL"),)
     parser.add_argument("--disable_augmentation", action="store_true")
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--num_workers", type=int, default=8)
-    parser.add_argument(
-        "--log_interval",
-        type=int,
-        default=100,
-        help="mostra o progresso a cada N batches",
-    )
+    parser.add_argument("--log_interval",type=int,default=100,help="mostra o progresso a cada N batches",)
 
     # Validação.
     parser.add_argument("--val_every", type=int, default=1)
@@ -443,10 +431,34 @@ def train_one_epoch(
 
         optimizer.zero_grad(set_to_none=True)
 
-        # Forward com informações HVI auxiliares.
-        output, aux = model(input_img, return_aux=True)
-        loss, loss_logs = criterion(output, label, aux)
+        # Habilita BF16 nas GPUs compatíveis.
 
+        use_amp = (
+            device.type == "cuda"
+            and torch.cuda.is_bf16_supported()
+        )
+
+        with torch.autocast(
+            device_type=device.type,
+            dtype=torch.bfloat16,
+            enabled=use_amp
+        ):
+            output, aux = model(
+                input_img,
+                return_aux=True
+            )
+
+        # Mantém a função de perda em FP32.
+        output = output.float()
+        aux = {
+            key: value.float()
+            if torch.is_tensor(value)
+            and value.is_floating_point()
+            else value
+
+            for key, value in aux.items()
+        }
+        loss, loss_logs = criterion(output,label.float(),aux)
         if not torch.isfinite(loss):
             raise FloatingPointError(
                 f"Loss inválida na época {epoch + 1}, batch {batch_idx + 1}: "

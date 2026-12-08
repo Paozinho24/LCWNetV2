@@ -4,25 +4,6 @@ import torchvision.ops as ops
 import torch.nn as nn
 import torch.nn.functional as F
 
-
-
-# Ideia principal:
-# 1. A imagem RGB entra no intervalo [0,1].
-# 2. RGB e convertido para HVI, separando cor (H,V) e intensidade (I).
-# 3. A intensidade recebe informacao Wavelet e um ramo Restormer proprio.
-# 4. A cor recebe um ramo Restormer separado.
-# 5. Os dois ramos trocam informacao por uma fusao residual controlada.
-# 6. A intensidade e corrigida por uma curva limitada, iniciada em identidade.
-# 7. A cor pode ficar travada ou receber apenas uma pequena correcao limitada.
-# 8. HVI e convertido novamente para RGB e limitado a [0,1].
-#
-
-
-
-# HVI: conversao RGB <-> HVI
-# Baseada na transformacao oficial do HVI-CIDNet, com uma adaptacao de
-# estabilidade: k pode ficar fixo durante os primeiros experimentos.
-
 class HVITransform(nn.Module):
     def __init__(self, density_k=0.2, learnable_k=False):
         super().__init__()
@@ -33,24 +14,16 @@ class HVITransform(nn.Module):
             self.density_k = nn.Parameter(torch.tensor([density_k], dtype=torch.float32))
         else:
             self.register_buffer("density_k", torch.tensor([density_k], dtype=torch.float32))
-            
-    @staticmethod
-    def limit_chroma_vector(hv, eps=1e-8):
-        magnitude = torch.sqrt(
-        hv.pow(2).sum(dim=1,keepdim=True)+ eps)
-        scale = torch.clamp(1.0 / magnitude,max=1.0)
-        return hv * scale
-    
-    
-
     def current_k(self):
         # Evita valores nao positivos caso k seja aprendivel.
+        
         return self.density_k.clamp_min(1e-3)
 
     def color_sensitive_from_intensity(self, intensity):
         # Sensibilidade de cor dependente da intensidade.
         
         #Isso está aplicando a seguinte formula: (sin(intensity * 0.5 * pi) + eps)^k, onde k é um parâmetro de densidade que controla a sensibilidade da cor em relação à intensidade. A função seno é usada para mapear a intensidade para um intervalo de 0 a 1, e o valor resultante é elevado à potência de k para ajustar a sensibilidade da cor.
+        
         
         eps = 1e-8
         
@@ -109,7 +82,6 @@ class HVITransform(nn.Module):
 
         # Remove a modulacao de intensidade usada na transformacao direta.
         color_sensitive = self.color_sensitive_from_intensity(intensity)
-        
         
         h_norm = h_channel / (color_sensitive + eps)
         v_norm = v_channel / (color_sensitive + eps)
@@ -190,8 +162,6 @@ class LayerNorm2D(nn.Module):
             y = y * self.weight
         return y.reshape(b, h, w, c).permute(0, 3, 1, 2).contiguous()
 
-
-
 # MDTA do Restormer: atencao transposta entre canais, sem janelas espaciais.
 # Isso evita a grade fixa de window_size usada pelo Swin.
 
@@ -233,8 +203,6 @@ class RestormerAttention(nn.Module):
         out = out.reshape(b, c, h, w)
         return self.project_out(out)
 
-
-
 # GDFN do Restormer: feed-forward com convolucao depthwise e gating.
 
 class RestormerFeedForward(nn.Module):
@@ -257,9 +225,6 @@ class RestormerFeedForward(nn.Module):
         x1, x2 = self.dwconv(x).chunk(2, dim=1)
         x = F.gelu(x1) * x2
         return self.project_out(x)
-
-
-
 # Bloco Restormer completo: LN -> MDTA -> residual -> LN -> GDFN -> residual.
 
 class RestormerBlock(nn.Module):
@@ -281,9 +246,6 @@ class RestormerBlock(nn.Module):
         x = x + self.attn(self.norm1(x))
         x = x + self.ffn(self.norm2(x))
         return x
-
-
-
 # Haar DWT somente para extracao de informacao de frequencia da intensidade.
 # A DWT nao reconstrui diretamente a imagem final.
 
@@ -298,9 +260,7 @@ class HaarDWT(nn.Module):
         hl = (x00 + x01 - x10 - x11) * 0.5
         hh = (x00 - x01 - x10 + x11) * 0.5
         return ll, lh, hl, hh
-
-
-
+    
 # Ramo Wavelet de intensidade.
 # As quatro bandas viram features auxiliares e depois voltam a HxW por
 # interpolacao bilinear. Elas nao sao somadas diretamente ao RGB final.
@@ -339,9 +299,7 @@ class IntensityWaveletBranch(nn.Module):
     def current_threshold(self):
 
         # Softplus garante:
-        #
         # threshold > 0
-        #
         # sem precisar usar clamp.
         return F.softplus(
             self.detail_threshold_raw
@@ -361,13 +319,13 @@ class IntensityWaveletBranch(nn.Module):
             intensity = F.pad(intensity,(0, pad_w, 0, pad_h),mode=mode)
 
         
-        # 1. Decomposição Wavelet
+        # Decomposição Wavelet
         
         ll, lh, hl, hh = self.dwt(intensity)
 
-        # 2. Threshold aprendido
+        # Threshold aprendido
         threshold = (self.current_threshold().to(dtype=lh.dtype))
-        # 3. Shrinkage somente nas bandas
+        # Shrinkage somente nas bandas
         #    de detalhe
 
         lh = self.soft_threshold(lh, threshold)
@@ -380,49 +338,12 @@ class IntensityWaveletBranch(nn.Module):
         
         wave = self.band_fusion(torch.cat([ll, lh, hl, hh],dim=1))
         
-        # 5. Retorna à resolução original
+        # Retorna à resolução original
 
         wave = F.interpolate(wave,size=intensity.shape[-2:],mode="bilinear",align_corners=False)
         wave = self.refine(wave)
 
         return wave[:,:,:h0,:w0]
-
-
-
-
-
-
-# class IntensityWaveletBranch(nn.Module):
-#     def __init__(self, channels):
-#         super().__init__()
-#         self.dwt = HaarDWT()
-#         self.band_fusion = nn.Sequential(
-#             nn.Conv2d(4, channels, 3, padding=1),
-#             nn.PReLU(num_parameters=channels),
-#             nn.Conv2d(channels, channels, 3, padding=1),
-#         )
-#         self.refine = nn.Sequential(
-#             nn.Conv2d(channels, channels, 3, padding=1),
-#             nn.PReLU(num_parameters=channels),
-#             nn.Conv2d(channels, channels, 3, padding=1),
-#         )
-
-#     def forward(self, intensity):
-#         h0, w0 = intensity.shape[-2:]
-#         pad_h = h0 % 2
-#         pad_w = w0 % 2
-#         if pad_h or pad_w:
-#             mode = "reflect" if h0 > 1 and w0 > 1 else "replicate"
-#             intensity = F.pad(intensity, (0, pad_w, 0, pad_h), mode=mode)
-
-#         ll, lh, hl, hh = self.dwt(intensity)
-        
-#         wave = self.band_fusion(torch.cat([ll, lh, hl, hh], dim=1))
-#         wave = F.interpolate(wave, size=intensity.shape[-2:], mode="bilinear", align_corners=False)
-#         wave = self.refine(wave)
-#         return wave[:, :, :h0, :w0]
-    
-
 
 class CrossBranchFusion(nn.Module):
     def __init__(
@@ -431,36 +352,29 @@ class CrossBranchFusion(nn.Module):
         scale=0.1
     ):
         super().__init__()
-
         self.scale = float(scale)
-
         # Intensidade -> cor
         self.intensity_to_color = nn.Conv2d(
             channels,
             channels,
             kernel_size=1
         )
-
         # Cor -> intensidade
         self.color_to_intensity = nn.Conv2d(
             channels,
             channels,
             kernel_size=1
         )
-
         # A interação começa desligada
         nn.init.zeros_(
             self.intensity_to_color.weight
         )
-
         nn.init.zeros_(
             self.intensity_to_color.bias
         )
-
         nn.init.zeros_(
             self.color_to_intensity.weight
         )
-
         nn.init.zeros_(
             self.color_to_intensity.bias
         )
@@ -572,8 +486,71 @@ class DeformableResidualBlock(nn.Module):
 
         return x + out
 
-#Usar apenas um retorno no cross attenction , porém nisso é preciso o caminho principal da rede
 
+class AdaptiveChromaticDenoisingBlock(nn.Module):
+
+    def __init__(self, channels, layernorm_type="WithBias"):
+        super().__init__()
+
+        self.norm = LayerNorm2D(channels, layernorm_type)
+
+        self.dwconv1 = nn.Conv2d(
+            channels, channels, kernel_size=3,
+            padding=1, dilation=1, groups=channels
+        )
+
+        self.dwconv2 = nn.Conv2d(
+            channels, channels, kernel_size=3,
+            padding=2, dilation=2, groups=channels
+        )
+
+        self.dwconv3 = nn.Conv2d(
+            channels, channels, kernel_size=3,
+            padding=3, dilation=3, groups=channels
+        )
+
+        # Fusão multiescala.
+        self.fusion = nn.Sequential(
+            nn.Conv2d(channels*3, channels, kernel_size=1),
+            nn.PReLU(num_parameters=channels)
+        )
+
+        # Predição do residual cromático.
+        self.noise_head = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3,
+                      padding=1, groups=channels),
+            nn.PReLU(num_parameters=channels),
+            nn.Conv2d(channels, channels, kernel_size=1)
+        )
+
+        # Gate adaptativo.
+        self.gate = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=1),
+            nn.Sigmoid()
+        )
+
+        # Inicialização residual em identidade.
+        nn.init.zeros_(self.noise_head[-1].weight)
+        nn.init.zeros_(self.noise_head[-1].bias)
+
+    def forward(self, x):
+
+        x_norm = self.norm(x)
+
+        f1 = self.dwconv1(x_norm)
+        f2 = self.dwconv2(x_norm)
+        f3 = self.dwconv3(x_norm)
+
+        features = self.fusion(
+            torch.cat([f1, f2, f3], dim=1)
+        )
+
+        noise_residual = self.noise_head(features)
+
+        gate = self.gate(features)
+
+        return x - gate * noise_residual
+        
 
 # Arquitetura principal.
 
@@ -623,6 +600,7 @@ class LCWHVINet(nn.Module):
         nn.init.zeros_(self.intensity_global[-1].weight)
         nn.init.zeros_(self.intensity_global[-1].bias)
 
+        self.color_denoising = (AdaptiveChromaticDenoisingBlock(channels=channels,layernorm_type=layernorm_type))
 
 
         # Converte RGB <-> HVI.
@@ -692,7 +670,6 @@ class LCWHVINet(nn.Module):
         
         # Adicionando uma cabeça residual extra para o ramo de intensidade para pequenas correções de intensidade, caso necessário por causa da transformação matemática. 
         
-        
         self.intensity_residual_head = nn.Sequential(
             nn.Conv2d(channels, channels, kernel_size=3 , padding=1, bias=bias),
             nn.PReLU(num_parameters=channels),
@@ -700,37 +677,15 @@ class LCWHVINet(nn.Module):
 
         )
         
-        
-
-        # A cabeca de cor preve somente uma pequena correcao em H e V.
-        self.color_head = nn.Sequential(
-            nn.Conv2d(channels, channels, 3, padding=1, bias=bias),
+        self.color_head = nn.Sequential(nn.Conv2d(channels, channels, 3,padding=1, bias=bias),
             nn.PReLU(num_parameters=channels),
-            nn.Conv2d(channels, 2, 3, padding=1, bias=True),
+            nn.Conv2d(channels, 3, 3,padding=1, bias=True)
         )
 
-        # Inicializacao em zero: a rede comeca como identidade.
-        nn.init.zeros_(self.intensity_residual_head[-1].weight)
-        nn.init.zeros_(self.intensity_residual_head[-1].bias)
-        nn.init.zeros_(self.intensity_head[-1].weight)
-        nn.init.zeros_(self.intensity_head[-1].bias)
-        nn.init.zeros_(self.color_head[-1].weight)
-        nn.init.zeros_(self.color_head[-1].bias)
-        #Tentar utilizar outros inicializadores nas cabeças 
+        
 
     def current_hvi_k(self):
         return self.hvi.current_k()
-
-
-
-    # def apply_intensity_curve(self, intensity, raw_curve):
-    #     # tanh limita a curva. Com raw_curve=0, a transformacao e identidade.
-    #     curve = self.curve_scale * torch.tanh(raw_curve)
-    #     enhanced = intensity
-    #     for _ in range(self.curve_steps):
-    #         enhanced = enhanced + curve * enhanced * (1.0 - enhanced)
-    #         enhanced = enhanced.clamp(0.0, 1.0)
-    #     return enhanced, curve
 
     def apply_intensity_curve(self,intensity,raw_curve):
         curves = (self.curve_scale* torch.tanh(raw_curve))
@@ -741,13 +696,17 @@ class LCWHVINet(nn.Module):
 
         return enhanced, curves
 
-
     def forward(self, img, return_aux=False):
         # A nova arquitetura trabalha exclusivamente em [0,1].
         img = img.clamp(0.0, 1.0)
 
         # 1. RGB -> HVI.
-        hvi_in = self.hvi.rgb_to_hvi(img)
+        
+        
+        with torch.autocast(device_type=img.device.type,enabled=False):
+            hvi_in = self.hvi.rgb_to_hvi(img.float())
+                
+        
         hv_in = hvi_in[:, 0:2]
         intensity_in = hvi_in[:, 2:3]
 
@@ -767,18 +726,13 @@ class LCWHVINet(nn.Module):
         else:
             wave_feat = torch.zeros_like(intensity_feat)
             
-        # intensity_feat = intensity_feat + self.wavelet_scale * wave_feat
 
-        # # 4. Processamento profundo com Restormer, sem janelas espaciais.
-        # color_feat = self.color_body(color_feat)
-        # intensity_feat = self.intensity_body(intensity_feat)
-        
         intensity_feat = intensity_feat + self.wavelet_scale * wave_feat 
         
-        #4. Refinamento especial adaptativo com convoluções deformáveis para intensidade
+        # Refinamento especial adaptativo com convoluções deformáveis para intensidade
         intensity_feat = self.intensity_deform(intensity_feat) 
-        
-        # 5. Processamento profundo com Restormer, sem janelas espaciais.
+    
+        # Processamento profundo com Restormer, sem janelas espaciais.
         color_feat = self.color_body(color_feat)
         intensity_feat = self.intensity_body(intensity_feat)
 
@@ -786,10 +740,14 @@ class LCWHVINet(nn.Module):
 
         intensity_feat = intensity_feat + global_context
         
-        # 6. Interacao controlada entre os dois ramos.
+        
+        # Interacao controlada entre os dois ramos.
         color_feat, intensity_feat = self.cross_fusion(color_feat, intensity_feat)
 
-        # 7. Corrige intensidade por uma curva limitada e iniciada em identidade.
+        color_feat = self.color_denoising(color_feat)
+
+
+        # Corrige intensidade por uma curva limitada e iniciada em identidade.
         raw_curve = self.intensity_head(intensity_feat)
         intensity_curve , curve = self.apply_intensity_curve(intensity_in, raw_curve)
         
@@ -798,38 +756,44 @@ class LCWHVINet(nn.Module):
         residual_i = 0.1 * torch.tanh(self.intensity_residual_head(intensity_feat))
         intensity_out = (intensity_curve + residual_i).clamp(0.0,1.0)
         
-        
-        # raw_curve = self.intensity_head(intensity_feat)
-        # intensity_out, curve = self.apply_intensity_curve(intensity_in, raw_curve)
+     
+        # Reconstrução cromática adaptativa.
 
-        #Correção cromática independente da intesidade 
-        
-        color_sensitivity = self.hvi.color_sensitive_from_intensity(intensity_in)
-        hv_normalized_in = hv_in / (color_sensitivity + 1e-8)
-        hv_normalized_in = self.hvi.limit_chroma_vector(hv_normalized_in)
-        
-        # Prediz correção no espaço cromático normalizado.
-        raw_delta_hv_normalized = (self.color_head(color_feat))
+        raw_color = self.color_head(color_feat)
 
+        # Separa a cromaticidade e o gate.
+        raw_hv = raw_color[:, 0:2]
+
+        raw_gate = raw_color[:, 2:3]
+
+        # Predição dos componentes cromáticos.
+        hv_pred = torch.tanh(raw_hv)
+
+        # Limita a magnitude do vetor cromático.
+        magnitude = torch.sqrt(hv_pred.pow(2).sum(dim=1,keepdim=True) + 1e-8)
+        hv_pred = (hv_pred / magnitude.clamp_min(1.0))
+
+        # Calcula a sensibilidade cromática
+        # utilizando a intensidade restaurada.
+        k = self.hvi.current_k().to(device=intensity_out.device,dtype=intensity_out.dtype)
+        color_sensitivity = (torch.sin(intensity_out * 0.5 * math.pi) + 1e-8).pow(k)
+        # Modulação cromática no espaço HVI.
+        hv_pred = hv_pred * color_sensitivity
+        # Gate adaptativo por pixel.
+        color_gate = torch.sigmoid(raw_gate)
+        # Compatibilidade com o modo lock.
         if self.color_mode == "lock":
-            delta_hv_normalized = (raw_delta_hv_normalized* 0.0)
-        else:
-            delta_hv_normalized = (self.color_scale* torch.tanh(raw_delta_hv_normalized))
-
-        # Aplica correção à cromaticidade.
-        hv_normalized_out = (hv_normalized_in+ delta_hv_normalized)
-        hv_normalized_out = (self.hvi.limit_chroma_vector(hv_normalized_out))
-
-        # Reintroduz a modulação usando agora I_out.
-        color_sensitive_out = (self.hvi.color_sensitive_from_intensity(intensity_out))
-
-        hv_out = (hv_normalized_out* color_sensitive_out).clamp(-1.0,1.0)
-        # Delta efetivo no espaço HVI original.
-        delta_hv = (hv_out - hv_in)
-                
-        # 9. Junta H, V e I corrigidos e volta para RGB.
+            color_gate = color_gate * 0.0
+        # Reconstrução cromática.
+        hv_out = ((1.0 - color_gate) * hv_in+ color_gate * hv_pred).clamp(-1.0, 1.0)
+        # Correção cromática efetiva.
+        delta_hv = hv_out - hv_in        
+        # Junta H, V e I corrigidos e volta para RGB.
+        
         hvi_out = torch.cat([hv_out, intensity_out], dim=1)
-        output = self.hvi.hvi_to_rgb(hvi_out).clamp(0.0, 1.0)
+        
+        with torch.autocast(device_type=img.device.type,enabled=False):
+            output = self.hvi.hvi_to_rgb(hvi_out.float()).clamp(0.0, 1.0)
 
         # Valores internos para validacao e diagnostico.
         if not self.training:
@@ -853,9 +817,8 @@ class LCWHVINet(nn.Module):
                 "intensity_out": intensity_out,
                 "curve": curve,
                 "delta_hv": delta_hv,
-                "delta_hv_normalized": delta_hv_normalized,
-                "hv_normalized_in": hv_normalized_in,
-                "hv_normalized_out": hv_normalized_out,
+                "hv_pred": hv_pred,
+                "color_gate": color_gate,
             }
             return output, aux
 
