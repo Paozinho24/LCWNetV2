@@ -227,6 +227,131 @@ class RestormerFeedForward(nn.Module):
         return self.project_out(x)
 # Bloco Restormer completo: LN -> MDTA -> residual -> LN -> GDFN -> residual.
 
+
+class MultiHeadLatentTransposedAttention(nn.Module):
+    def __init__(self, dim, num_heads=4, bias=False, latent_ration=0.75):
+        super().__init__()
+
+        if not 0.0 < latent_ration <= 1.0:
+            raise ValueError("latent_ration precisa estar entre 0 e 1.")
+        
+        self.num_heads = num_heads
+        
+        latent_dim = int(dim * latent_ration)
+        
+        latent_dim = (latent_dim // num_heads) * num_heads
+        
+        if latent_dim < num_heads:
+            raise ValueError("Dimensão latente insuficiente.")
+
+        self.latent_dim = latent_dim
+        self.temperature = nn.Parameter(torch.ones(num_heads, 1, 1))
+        
+        # Projeção da Query no espaço latente.
+        self.q_down = nn.Conv2d(
+            dim,
+            latent_dim,
+            kernel_size=1,
+            bias=bias
+        )
+
+        # Compressão compartilhada de Key e Value.
+        self.kv_down = nn.Conv2d(
+            dim,
+            latent_dim,
+            kernel_size=1,
+            bias=bias
+        )
+
+        # Projeções independentes de K e V
+        # a partir da representação compartilhada.
+        self.kv_projection = nn.Conv2d(
+            latent_dim,
+            latent_dim * 2,
+            kernel_size=1,
+            bias=bias
+        )
+
+        # Enriquecimento espacial, preservado do MDTA.
+        self.qkv_dwconv = nn.Conv2d(
+            latent_dim * 3,
+            latent_dim * 3,
+            kernel_size=3,
+            padding=1,
+            groups=latent_dim * 3,
+            bias=bias
+        )
+
+        # Recuperação da dimensão original.
+        self.project_out = nn.Conv2d(
+            latent_dim,
+            dim,
+            kernel_size=1,
+            bias=bias
+        )
+
+    def forward(self, x):
+
+        b, c, h, w = x.shape
+
+        # Query latente.
+        q = self.q_down(x)
+
+        # Representação latente compartilhada.
+        latent_kv = self.kv_down(x)
+
+        # Key e Value latentes.
+        kv = self.kv_projection(latent_kv)
+
+        # Extração espacial.
+        qkv = torch.cat([q, kv], dim=1)
+
+        qkv = self.qkv_dwconv(qkv)
+
+        q, k, v = qkv.chunk(3, dim=1)
+
+        head_dim = (
+            self.latent_dim // self.num_heads
+        )
+
+        # Atenção transposta no espaço latente.
+        q = q.reshape(
+            b, self.num_heads,
+            head_dim, h * w
+        )
+
+        k = k.reshape(
+            b, self.num_heads,
+            head_dim, h * w
+        )
+
+        v = v.reshape(
+            b, self.num_heads,
+            head_dim, h * w
+        )
+
+        # Normalização original do Restormer.
+        q = F.normalize(q, dim=-1)
+        k = F.normalize(k, dim=-1)
+
+        # Matriz de atenção entre canais latentes.
+        attn = (
+            q @ k.transpose(-2, -1)
+        ) * self.temperature
+
+        attn = attn.softmax(dim=-1)
+
+        out = attn @ v
+
+        out = out.reshape(
+            b, self.latent_dim, h, w
+        )
+
+        # Retorna à dimensão original.
+        return self.project_out(out)       
+
+
+
 class RestormerBlock(nn.Module):
     def __init__(
         self,
@@ -238,7 +363,7 @@ class RestormerBlock(nn.Module):
     ):
         super().__init__()
         self.norm1 = LayerNorm2D(dim, layernorm_type)
-        self.attn = RestormerAttention(dim, num_heads, bias)
+        self.attn = MultiHeadLatentTransposedAttention(dim=dim,num_heads=num_heads,bias=bias,latent_ratio=0.75)
         self.norm2 = LayerNorm2D(dim, layernorm_type)
         self.ffn = RestormerFeedForward(dim, expansion_factor, bias)
 
