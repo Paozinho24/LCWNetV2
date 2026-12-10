@@ -229,18 +229,18 @@ class RestormerFeedForward(nn.Module):
 
 
 class MultiHeadLatentTransposedAttention(nn.Module):
-    def __init__(self, dim, num_heads=4, bias=False, latent_ration=0.75):
+    def __init__(self, dim, num_heads=4, bias=False, latent_ratio=0.75):
         super().__init__()
 
-        if not 0.0 < latent_ration <= 1.0:
-            raise ValueError("latent_ration precisa estar entre 0 e 1.")
-        
+        if not 0.0 < latent_ratio <= 1.0:
+            raise ValueError("latent_ratio precisa estar entre 0 e 1.")
+
         self.num_heads = num_heads
-        
-        latent_dim = int(dim * latent_ration)
-        
+
+        latent_dim = int(dim * latent_ratio)
+
         latent_dim = (latent_dim // num_heads) * num_heads
-        
+
         if latent_dim < num_heads:
             raise ValueError("Dimensão latente insuficiente.")
 
