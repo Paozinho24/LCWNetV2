@@ -98,7 +98,7 @@ def get_args():
     parser.add_argument("--edge_strength", type=float, default=10.0)
 
     # Otimizador.
-    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--epochs", type=int, default=120)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--min_lr", type=float, default=1e-6)
     parser.add_argument("--weight_decay", type=float, default=1e-4)
