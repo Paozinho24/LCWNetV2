@@ -106,7 +106,7 @@ def get_args():
     parser.add_argument("--beta2", type=float, default=0.999)
     parser.add_argument("--warmup_epochs", type=int, default=5)
     parser.add_argument("--grad_clip", type=float, default=1.0)
-    parser.add_argument("--optimizer", type=str, default="adamw", choices=["adamw", "sophia"])
+    parser.add_argument("--optimizer", type=str, default="sophia", choices=["adamw", "sophia"])
     parser.add_argument("--sophia_rho", type=float, default=1.0)
     parser.add_argument("--hessian_interval", type=int, default=10)
     
