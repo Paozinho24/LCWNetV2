@@ -12,7 +12,7 @@ from torchvision.transforms.functional import to_pil_image, pil_to_tensor
 from models.lcw_hvi_backbone import LCWHVINet
 from dataload.llie_dataset import DATASET_CHOICES, IMAGE_EXTENSIONS, resolve_dataset_paths
 
-ARCHITECTURE_VERSION = "LCWHVINet_HVI_TESTE_32"
+ARCHITECTURE_VERSION = "LCWHVINet_HVI_TESTE_32_sophia"
 
 # Argumentos da inferência.
 def get_args():
@@ -103,10 +103,21 @@ def get_args():
         default=0,
     )
 
+    # FLOPs para uma entrada RGB quadrada, batch 1.
+    parser.add_argument(
+        "--flops_size",
+        type=int,
+        default=256,
+        help="resolução do cálculo de FLOPs; 0 desativa",
+    )
+
     return parser.parse_args()
 
 
 def validate_args(args):
+    if args.flops_size < 0:
+        raise ValueError("flops_size não pode ser negativo.")
+
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA foi solicitada, mas nenhuma GPU CUDA está disponível.")
 
@@ -697,6 +708,58 @@ def write_summary(path, summary):
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+# Estima o custo de um forward, sem LPIPS, métricas ou tiles.
+def calculate_flops(model, device, image_size):
+    lines = [
+        f"Entrada FLOPs:        1 x 3 x {image_size} x {image_size}",
+        "Convenção:            1 FMA = 1 FLOP (fvcore)",
+    ]
+
+    try:
+        from fvcore.nn import FlopCountAnalysis
+
+        # Aproxima a parte de convolução da DeformConv2d.
+        # Não inclui a interpolação/modulação interna do operador.
+        def deform_conv_flops(inputs, outputs):
+            weight_shape = inputs[1].type().sizes()
+            output_shape = outputs[0].type().sizes()
+            return math.prod(output_shape) * math.prod(weight_shape[1:])
+
+        with torch.no_grad():
+            dummy = torch.rand(
+                1, 3, image_size, image_size,
+                device=device,
+                dtype=next(model.parameters()).dtype,
+            )
+
+            analysis = FlopCountAnalysis(model, (dummy,))
+            analysis.set_op_handle(
+                "torchvision::deform_conv2d", deform_conv_flops
+            )
+            analysis.unsupported_ops_warnings(False)
+            analysis.uncalled_modules_warnings(False)
+
+            flops = analysis.total()
+            unsupported = dict(analysis.unsupported_ops())
+
+        lines.append(f"FLOPs estimados:      {flops:,.0f}")
+        lines.append(f"GFLOPs estimados:     {flops / 1e9:.6f}")
+        if unsupported:
+            lines.append(f"Ops não contabilizadas: {unsupported}")
+        lines.append(
+            "Observação: convolução deformável estimada sem o custo "
+            "interno de interpolação/modulação; outras operações "
+            "podem não estar contabilizadas."
+        )
+
+    except ImportError:
+        lines.append("FLOPs indisponíveis. Instale: pip install fvcore")
+    except Exception as error:
+        lines.append(f"Não foi possível calcular FLOPs: {error}")
+
+    return lines
+
+
 def main():
     args = get_args()
     validate_args(args)
@@ -979,6 +1042,18 @@ def main():
     if device.type == "cuda":
         max_memory = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
         print(f"Pico de memória:      {max_memory:.3f} GB")
+
+    # Somente após inferir, salvar e medir todas as imagens.
+    # Assim o cálculo de FLOPs não interfere na reconstrução ou no tempo.
+    if args.flops_size > 0:
+        del lpips_metric
+        flops_lines = calculate_flops(model, device, args.flops_size)
+        print("\nCUSTO COMPUTACIONAL")
+        for line in flops_lines:
+            print(line)
+        with open(summary_path, "a", encoding="utf-8") as file:
+            file.write("\nCUSTO COMPUTACIONAL\n")
+            file.write("\n".join(flops_lines) + "\n")
 
     print("=" * 84)
 
