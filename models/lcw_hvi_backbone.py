@@ -590,7 +590,7 @@ class LCWHVINet(nn.Module):
 
         # Resume as features da imagem para orientar a iluminação.
         self.intensity_global = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
+            nn.AdaptiveAvgPool2d((4,4)),
             nn.Conv2d(channels, channels, 1),
             nn.PReLU(num_parameters=channels),
             nn.Conv2d(channels, channels, 1),
@@ -700,13 +700,11 @@ class LCWHVINet(nn.Module):
         # A nova arquitetura trabalha exclusivamente em [0,1].
         img = img.clamp(0.0, 1.0)
 
-        # 1. RGB -> HVI.
-        
-        
+        #  RGB -> HVI.
+
         with torch.autocast(device_type=img.device.type,enabled=False):
             hvi_in = self.hvi.rgb_to_hvi(img.float())
                 
-        
         hv_in = hvi_in[:, 0:2]
         intensity_in = hvi_in[:, 2:3]
 
@@ -726,7 +724,6 @@ class LCWHVINet(nn.Module):
         else:
             wave_feat = torch.zeros_like(intensity_feat)
             
-
         intensity_feat = intensity_feat + self.wavelet_scale * wave_feat 
         
         # Refinamento especial adaptativo com convoluções deformáveis para intensidade
@@ -737,7 +734,13 @@ class LCWHVINet(nn.Module):
         intensity_feat = self.intensity_body(intensity_feat)
 
         global_context = self.intensity_global(intensity_feat)
-
+        
+        global_context = F.interpolate(global_context,
+                                       size=intensity_feat.shape[-2:],
+                                       mode="bilinear",
+                                       align_corners=False
+                                    )
+        
         intensity_feat = intensity_feat + global_context
         
         
@@ -753,7 +756,7 @@ class LCWHVINet(nn.Module):
         
         #correção espacial adicional limitada a 0.1
         
-        residual_i = 0.1 * torch.tanh(self.intensity_residual_head(intensity_feat))
+        residual_i = 0.2 * torch.tanh(self.intensity_residual_head(intensity_feat))
         intensity_out = (intensity_curve + residual_i).clamp(0.0,1.0)
         
      

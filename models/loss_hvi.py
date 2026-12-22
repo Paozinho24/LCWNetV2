@@ -270,9 +270,9 @@ class LCWHVITotalLoss(nn.Module):
         )
 
         logs = {
-            "loss_total": float(total.detach().cpu()),
-            "loss_rgb": float(loss_rgb.detach().cpu()),
-            "loss_mse": float(loss_mse.detach().cpu()),
+            "loss_total": total.detach(),
+            "loss_rgb": loss_rgb.detach(),
+            "loss_mse": loss_mse.detach(),
             "loss_intensity": float(loss_intensity.detach().cpu()),
             "loss_hv": float(loss_hv.detach().cpu()),
             "loss_chroma": float(loss_chroma.detach().cpu()),

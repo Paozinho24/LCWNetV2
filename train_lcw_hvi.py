@@ -186,106 +186,6 @@ def seed_worker(worker_id):
     random.seed(worker_seed)
 
 
-# # # Warmup linear seguido de cosine decay.
-
-# def build_scheduler(
-#     optimizer,
-#     epochs,
-#     steps_per_epoch,
-#     warmup_epochs,
-#     base_lr,
-#     min_lr,
-# ):
-#     total_steps = max(1, epochs * steps_per_epoch)
-#     warmup_steps = max(0, warmup_epochs * steps_per_epoch)
-
-#     min_factor = min_lr / base_lr
-#     warmup_start_factor = 0.1
-
-#     def lr_factor(step):
-#         if warmup_steps > 0 and step < warmup_steps:
-
-#             progress = step / max(1, warmup_steps - 1)
-
-#             return (
-#                 warmup_start_factor
-#                 + progress * (1.0 - warmup_start_factor)
-#             )
-
-#         cosine_steps = max(1, total_steps - warmup_steps)
-
-#         progress = (
-#             step - warmup_steps
-#         ) / cosine_steps
-
-#         progress = min(
-#             max(progress, 0.0),
-#             1.0,
-#         )
-
-#         cosine = 0.5 * (
-#             1.0
-#             + math.cos(math.pi * progress)
-#         )
-
-#         return (
-#             min_factor
-#             + (1.0 - min_factor) * cosine
-#         )
-
-#     return optim.lr_scheduler.LambdaLR(
-#         optimizer,
-#         lr_lambda=lr_factor,
-#     )
-
-
-# class ConsineAnnelingWarmRestartsDecay(CosineAnnealingWarmRestarts):
-#     def __init__(self, optimizer, T_0, T_mult=1, eta_min=0, last_epoch=-1, decay=1):
-        
-#         self.decay = float(decay)
-#         self.initial_lrs  = [
-#             group["lr"] 
-#             for group in optimizer.param_groups
-#         ]
-#         super().__init__(optimizer, T_0=T_0, T_mult=T_mult, eta_min=eta_min, last_epoch=last_epoch)
-        
-#         def step (self, epoch=None):
-#             if epoch is None:
-#                 if epoch < 0:
-#                     raise ValueError(f"Epoca deve ser maior ou igual a zero, mas epoch={epoch} foi fornecido.")
-                
-#                 if epoch >= self.T_0:
-#                     if self.T_mult == 1:
-#                         cycle_number = int(epoch // self.T_0)
-#                     else:
-#                         cycle_number = int(
-#                             math.log(
-#                                 epoch / self.T_0 * (self.T_mult - 1) + 1,
-#                                 self.T_mult,
-#                             )
-#                     )
-#                 else: 
-#                     cycle_number = 0
-                
-#                 self.base_lrs = [
-#                     initial_lr * (self.decay ** cycle_number)
-#                     for initial_lr in self.initial_lrs
-#                 ]
-#             else: 
-#                 # Necessário para funcionamento interno
-#                 # do scheduler durante inicialização.
-#                 if (
-#                     hasattr(self, "T_cur")
-#                     and hasattr(self, "T_i")
-#                     and self.T_cur + 1 == self.T_i
-#                 ):
-
-#                     self.base_lrs = [
-#                         base_lr * self.decay
-#                         for base_lr in self.base_lrs
-#                     ]
-#             super().step(epoch)
-
 
 def build_scheduler(
     optimizer,
@@ -445,7 +345,10 @@ def train_one_epoch(
     total_batches = len(train_loader)
     log_interval = max(1, int(log_interval))
 
-    metric_sums = {key: 0.0 for key in LOSS_KEYS}
+    # As três perdas destacadas do grafo ficam no dispositivo até o log ou o resumo.
+    tensor_keys = ("loss_total", "loss_rgb", "loss_mse")
+    tensor_sums = torch.zeros(len(tensor_keys), device=device, dtype=torch.float64)
+    metric_sums = {key: 0.0 for key in LOSS_KEYS if key not in tensor_keys}
     sample_count = 0
     batch_count = 0
     grad_norm_sum = 0.0
@@ -550,8 +453,13 @@ def train_one_epoch(
         batch_count += 1
         grad_norm_sum += grad_norm
 
-        for key in LOSS_KEYS:
-            metric_sums[key] += float(loss_logs[key]) * batch_size
+        # as_tensor também aceita um critério externo que devolva um float.
+        batch_losses = torch.stack([
+            torch.as_tensor(loss_logs[key], device=device) for key in tensor_keys
+        ]).detach()
+        tensor_sums.add_(batch_losses, alpha=batch_size)
+        for key in metric_sums:
+            metric_sums[key] += loss_logs[key] * batch_size
 
         # Diagnósticos para acompanhar iluminação e cor.
         curve_abs = float(aux["curve"].detach().abs().mean().cpu())
@@ -570,6 +478,7 @@ def train_one_epoch(
         ):
             progress = 100.0 * (batch_idx + 1) / total_batches
             lr = optimizer.param_groups[0]["lr"]
+            loss_logs.update(zip(tensor_keys, batch_losses.tolist()))
 
             print(
                 f"Epoch {epoch + 1:03d} | "
@@ -592,6 +501,7 @@ def train_one_epoch(
 
         end = time.time()
 
+    metric_sums.update(zip(tensor_keys, tensor_sums.tolist()))
     averages = reduce_train_statistics(
         metric_sums, sample_count, grad_norm_sum, batch_count,
         curve_abs_sum, delta_abs_sum, high_clip_sum, device,

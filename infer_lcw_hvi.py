@@ -107,7 +107,7 @@ def get_args():
     parser.add_argument(
         "--flops_size",
         type=int,
-        default=256,
+        default=128,
         help="resolução do cálculo de FLOPs; 0 desativa",
     )
 
